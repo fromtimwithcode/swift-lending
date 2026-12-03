@@ -5,6 +5,12 @@ import { describe, expect, test } from "vitest";
 import { api, internal } from "./_generated/api";
 import schema from "./schema";
 
+// Statements cannot be dated before today, so tests that only check principal
+// use a date relative to the clock instead of a fixed one that goes stale.
+function tomorrowUsDate() {
+  const date = new Date(Date.now() + 24 * 60 * 60 * 1000);
+  return `${String(date.getUTCMonth() + 1).padStart(2, "0")}/${String(date.getUTCDate()).padStart(2, "0")}/${date.getUTCFullYear()}`;
+}
 const modules = import.meta.glob("./**/*.ts");
 
 describe("loan configuration snapshot migration", () => {
@@ -192,7 +198,7 @@ describe("funding ledger reconciliation", () => {
       .withIdentity({ subject: fixture.userId })
       .query(api.payoffs.getPayoffStatement, {
         loanId: fixture.loanId,
-        goodThroughDate: "10/01/2026",
+        goodThroughDate: tomorrowUsDate(),
       });
     expect(statement.principal).toBe(170_000);
   });
@@ -302,7 +308,7 @@ describe("funding ledger reconciliation", () => {
       .withIdentity({ subject: fixture.userId })
       .query(api.payoffs.getPayoffStatement, {
         loanId: fixture.loanId,
-        goodThroughDate: "10/01/2026",
+        goodThroughDate: tomorrowUsDate(),
       });
     expect(statement.principal).toBe(170_000);
   });

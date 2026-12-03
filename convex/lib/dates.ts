@@ -18,6 +18,33 @@ export function parseUsDate(value: string): Date | null {
   return date;
 }
 
+const MS_PER_DAY = 24 * 60 * 60 * 1000;
+
+/** Days since 1970-01-01 for a calendar date, independent of the process time zone. */
+export function parseUsDayNumber(value: string): number | null {
+  const match = value.trim().match(/^(\d{1,2})\/(\d{1,2})\/(\d{4})$/);
+  if (!match) return null;
+
+  const month = Number(match[1]);
+  const day = Number(match[2]);
+  const year = Number(match[3]);
+  const date = new Date(Date.UTC(year, month - 1, day));
+  if (
+    date.getUTCFullYear() !== year ||
+    date.getUTCMonth() !== month - 1 ||
+    date.getUTCDate() !== day
+  ) {
+    return null;
+  }
+
+  return date.getTime() / MS_PER_DAY;
+}
+
+export function formatUsDayNumber(dayNumber: number) {
+  const date = new Date(dayNumber * MS_PER_DAY);
+  return `${String(date.getUTCMonth() + 1).padStart(2, "0")}/${String(date.getUTCDate()).padStart(2, "0")}/${date.getUTCFullYear()}`;
+}
+
 export function formatUsDate(date: Date) {
   return `${String(date.getMonth() + 1).padStart(2, "0")}/${String(date.getDate()).padStart(2, "0")}/${date.getFullYear()}`;
 }

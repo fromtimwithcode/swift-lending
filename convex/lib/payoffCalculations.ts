@@ -1,11 +1,17 @@
 import type { Doc, Id } from "../_generated/dataModel";
-import { parseUsDate } from "./dates";
+import { formatUsDayNumber, parseUsDayNumber } from "./dates";
 import { getCurrentPrincipalOut } from "./loanCalculations";
-import { isCombinedInterestChargeType, roundCents } from "./financialRules";
+import {
+  isCombinedInterestChargeType,
+  PERCENTAGE_DIVISOR,
+  roundCents,
+} from "./financialRules";
 import {
   FUNDING_LEDGER_ERROR,
   getFundingLedgerStatus,
 } from "./fundingLedger";
+
+const DAY_COUNT_BASIS = 360;
 
 type PayoffLoan = Pick<
   Doc<"loans">,
@@ -21,82 +27,119 @@ type PayoffPayment = Pick<
 >;
 type PayoffCharge = Pick<
   Doc<"loanCharges">,
-  "amount" | "dueDate" | "periodEnd" | "status" | "type"
+  | "amount"
+  | "principalBasis"
+  | "interestRate"
+  | "periodStart"
+  | "periodEnd"
+  | "dueDate"
+  | "status"
+  | "type"
 > & { _id?: Id<"loanCharges"> };
 
 export type DatedPayoff = {
   principal: number;
-  grossAccruedInterest: number;
+  interestBilledThrough: string | null;
+  billedInterestDue: number;
+  unbilledInterest: number;
   interestCredits: number;
   unpaidInterest: number;
   totalPayoff: number;
   perDiemInterest: number;
 };
 
-function payoffDayNumber(date: Date) {
-  return date.getFullYear() * 360 + date.getMonth() * 30 + date.getDate();
+type ChargeGroup = { charges: PayoffCharge[]; paid: number };
+
+function requireDay(value: string | undefined, label: string) {
+  const day = value ? parseUsDayNumber(value) : null;
+  if (day === null) throw new Error(`${label} is invalid`);
+  return day;
 }
 
-function getPayoffDays(start: Date, end: Date) {
-  return Math.max(0, payoffDayNumber(end) - payoffDayNumber(start));
-}
-
-function sumAmounts(items: { amount: number }[]) {
-  return items.reduce((sum, item) => sum + item.amount, 0);
+function dailyInterest(principal: number, annualRate: number) {
+  return (principal * annualRate) / PERCENTAGE_DIVISOR / DAY_COUNT_BASIS;
 }
 
 /**
- * A waived charge forgives only its unpaid balance. Payments are grouped the
- * same way as payment reminders: same-day interest charges share payments, and
- * those payments cover the charges still owed before reducing a waiver.
+ * Interest a charge has earned by the good-through date. A period still in
+ * progress earns the same per diem as unbilled days, so a payoff does not
+ * change when the charge for the current month is generated.
  */
-function getWaivedCredits(
+function getEarnedChargeAmount(charge: PayoffCharge, goodThrough: number) {
+  const start = requireDay(charge.periodStart, "Charge period start");
+  const end = requireDay(charge.periodEnd, "Charge period end");
+  if (end <= goodThrough) return charge.amount;
+  if (start > goodThrough) return 0;
+  return Math.min(
+    charge.amount,
+    dailyInterest(charge.principalBasis, charge.interestRate) *
+      (goodThrough - start + 1)
+  );
+}
+
+/**
+ * Groups charges the way payment reminders do (same-day monthly interest and
+ * draw proration share payments) and assigns each counted payment to one
+ * group. Payments that match no charge are returned as unapplied.
+ */
+function groupChargesWithPayments(
   charges: PayoffCharge[],
-  payments: PayoffPayment[],
-  goodThroughDate: Date
+  payments: PayoffPayment[]
 ) {
-  const groups = new Map<string, PayoffCharge[]>();
+  const groups = new Map<string, ChargeGroup>();
+  const keyByChargeId = new Map<string, string>();
+  const keyByDueDate = new Map<string, string>();
+
   charges.forEach((charge, index) => {
-    const key = isCombinedInterestChargeType(charge.type)
+    const combined = isCombinedInterestChargeType(charge.type);
+    const key = combined
       ? `interest:${charge.dueDate}`
       : `charge:${charge._id ?? index}`;
-    groups.set(key, [...(groups.get(key) ?? []), charge]);
+    const group = groups.get(key) ?? { charges: [], paid: 0 };
+    group.charges.push(charge);
+    groups.set(key, group);
+    if (charge._id) keyByChargeId.set(charge._id, key);
+    if (combined || !keyByDueDate.has(charge.dueDate)) {
+      keyByDueDate.set(charge.dueDate, key);
+    }
   });
 
-  let credits = 0;
-  for (const group of groups.values()) {
-    const waived = group.filter((charge) => charge.status === "waived");
-    if (waived.length === 0) continue;
-    const chargeIds = new Set(group.map((charge) => charge._id));
-    const paid = sumAmounts(
-      payments.filter(
-        (payment) =>
-          payment.dueDate === group[0].dueDate &&
-          (!payment.chargeId || chargeIds.has(payment.chargeId))
-      )
-    );
-    const owed = sumAmounts(group.filter((charge) => charge.status !== "waived"));
-    const waivedThroughPayoff = sumAmounts(
-      waived.filter(
-        (charge) =>
-          requireDate(charge.periodEnd, "Charge period end") <= goodThroughDate
-      )
-    );
-    credits += Math.max(0, waivedThroughPayoff - Math.max(0, paid - owed));
+  let unapplied = 0;
+  for (const payment of payments) {
+    if (payment.status === "missed") continue;
+    const key = payment.chargeId
+      ? keyByChargeId.get(payment.chargeId)
+      : keyByDueDate.get(payment.dueDate);
+    const group = key ? groups.get(key) : undefined;
+    if (group) group.paid += payment.amount;
+    else unapplied += payment.amount;
   }
-  return credits;
-}
 
-function requireDate(value: string | undefined, label: string) {
-  const date = value ? parseUsDate(value) : null;
-  if (!date) throw new Error(`${label} is invalid`);
-  return date;
+  return { groups: [...groups.values()], unapplied };
 }
 
 /**
- * Calculates a formal dated payoff using the loan's 30/360 convention.
- * Interest is segmented at each funded draw so later advances are not treated
- * as outstanding for the entire loan term.
+ * A group with no scheduled charge is settled: paid and waived periods owe
+ * nothing and leave no credit behind. Otherwise its earned, unwaived interest
+ * less its payments is owed, so a waiver forgives only the unpaid balance.
+ */
+function getGroupBalance(group: ChargeGroup, goodThrough: number) {
+  if (!group.charges.some((charge) => charge.status === "scheduled")) return 0;
+  const earned = group.charges
+    .filter((charge) => charge.status !== "waived")
+    .reduce(
+      (sum, charge) => sum + getEarnedChargeAmount(charge, goodThrough),
+      0
+    );
+  return Math.max(0, roundCents(earned - group.paid));
+}
+
+/**
+ * Calculates a dated payoff from the charge ledger. Billed interest periods
+ * owe their unpaid balances; each day after the last billed period through
+ * the good-through date accrues principal × rate ÷ 360, with later draws
+ * accruing from their wire dates. Credit from past periods is not carried
+ * forward against new interest.
  */
 export function calculateDatedPayoff(args: {
   loan: PayoffLoan;
@@ -105,24 +148,11 @@ export function calculateDatedPayoff(args: {
   charges: PayoffCharge[];
   goodThroughDate: string;
 }): DatedPayoff {
-  const closeDate = requireDate(args.loan.closeDate, "Close date");
-  const goodThroughDate = requireDate(args.goodThroughDate, "Good-through date");
-  if (goodThroughDate < closeDate) {
+  const closeDay = requireDay(args.loan.closeDate, "Close date");
+  const goodThrough = requireDay(args.goodThroughDate, "Good-through date");
+  if (goodThrough < closeDay) {
     throw new Error("Good-through date cannot be before the close date");
   }
-
-  const initialPrincipal = getCurrentPrincipalOut({
-    loanAmount: args.loan.loanAmount,
-    drawFundsTotal: args.loan.drawFundsTotal,
-    drawFundsUsed: 0,
-  });
-  const fundedDraws = args.draws
-    .filter((draw) => draw.status === "approved")
-    .map((draw) => ({
-      amount: draw.amountRequested,
-      date: requireDate(draw.wireDate, "Approved draw wire date"),
-    }))
-    .sort((a, b) => a.date.getTime() - b.date.getTime());
 
   const ledgerStatus = getFundingLedgerStatus({
     savedDrawFundsUsed: args.loan.drawFundsUsed,
@@ -132,85 +162,75 @@ export function calculateDatedPayoff(args: {
     throw new Error(FUNDING_LEDGER_ERROR);
   }
 
-  const dailyRate = args.loan.interestRate / 100 / 360;
-  let principal = initialPrincipal;
-  let periodStart = closeDate;
-  let grossAccruedInterest = 0;
-
-  for (const draw of fundedDraws) {
-    if (draw.date < closeDate) {
-      throw new Error("Approved draw wire date cannot be before the close date");
-    }
-    if (draw.date > goodThroughDate) break;
-
-    grossAccruedInterest += principal * dailyRate * getPayoffDays(periodStart, draw.date);
-    principal = roundCents(principal + draw.amount);
-    periodStart = draw.date;
+  const fundedDraws = args.draws
+    .filter((draw) => draw.status === "approved")
+    .map((draw) => ({
+      amount: draw.amountRequested,
+      day: requireDay(draw.wireDate, "Approved draw wire date"),
+    }))
+    .sort((a, b) => a.day - b.day);
+  if (fundedDraws.some((draw) => draw.day < closeDay)) {
+    throw new Error("Approved draw wire date cannot be before the close date");
   }
 
-  grossAccruedInterest +=
-    principal * dailyRate * getPayoffDays(periodStart, goodThroughDate);
-
-  const eligiblePayments = args.payments.filter((payment) => {
-    if (payment.status === "missed") return false;
-    return requireDate(payment.paymentDate, "Payment date") <= goodThroughDate;
+  const initialPrincipal = getCurrentPrincipalOut({
+    loanAmount: args.loan.loanAmount,
+    drawFundsTotal: args.loan.drawFundsTotal,
+    drawFundsUsed: 0,
   });
-  const paymentCredits = eligiblePayments.reduce(
-    (sum, payment) => sum + payment.amount,
-    0
+  const principalOn = (day: number) =>
+    roundCents(
+      fundedDraws
+        .filter((draw) => draw.day <= day)
+        .reduce((sum, draw) => sum + draw.amount, initialPrincipal)
+    );
+
+  const billedThrough = args.charges.reduce(
+    (latest, charge) =>
+      Math.max(latest, requireDay(charge.periodEnd, "Charge period end")),
+    closeDay - 1
   );
-  const paymentsByDueDate = new Map<string, number>();
-  for (const payment of eligiblePayments) {
-    paymentsByDueDate.set(
-      payment.dueDate,
-      (paymentsByDueDate.get(payment.dueDate) ?? 0) + payment.amount
-    );
-  }
 
-  const paidChargesByDueDate = new Map<string, number>();
-  for (const charge of args.charges) {
-    const isThroughPayoffDate =
-      requireDate(charge.periodEnd, "Charge period end") <= goodThroughDate;
-    if (
-      charge.status === "paid" &&
-      (charge.type === "prepaid_interest" || isThroughPayoffDate)
-    ) {
-      paidChargesByDueDate.set(
-        charge.dueDate,
-        (paidChargesByDueDate.get(charge.dueDate) ?? 0) + charge.amount
-      );
-    }
+  let unbilledInterest = 0;
+  let segmentStart = billedThrough + 1;
+  let segmentPrincipal = principalOn(segmentStart);
+  for (const draw of fundedDraws) {
+    if (draw.day <= segmentStart) continue;
+    if (draw.day > goodThrough) break;
+    unbilledInterest +=
+      dailyInterest(segmentPrincipal, args.loan.interestRate) *
+      (draw.day - segmentStart);
+    segmentPrincipal = roundCents(segmentPrincipal + draw.amount);
+    segmentStart = draw.day;
   }
+  unbilledInterest +=
+    dailyInterest(segmentPrincipal, args.loan.interestRate) *
+    Math.max(0, goodThrough - segmentStart + 1);
 
-  let paidStatusCredits = 0;
-  for (const [dueDate, paidChargeAmount] of paidChargesByDueDate) {
-    paidStatusCredits += Math.max(
-      0,
-      paidChargeAmount - (paymentsByDueDate.get(dueDate) ?? 0)
-    );
-  }
-
-  const waivedCredits = getWaivedCredits(
+  const { groups, unapplied } = groupChargesWithPayments(
     args.charges,
-    eligiblePayments,
-    goodThroughDate
+    args.payments
   );
-
-  const roundedGrossInterest = roundCents(grossAccruedInterest);
-  const interestCredits = roundCents(
-    paymentCredits + paidStatusCredits + waivedCredits
+  const billedInterestDue = roundCents(
+    groups.reduce((sum, group) => sum + getGroupBalance(group, goodThrough), 0)
   );
+  const roundedUnbilledInterest = roundCents(unbilledInterest);
+  const interestCredits = roundCents(unapplied);
   const unpaidInterest = Math.max(
     0,
-    roundCents(roundedGrossInterest - interestCredits)
+    roundCents(billedInterestDue + roundedUnbilledInterest - interestCredits)
   );
+  const principal = principalOn(goodThrough);
 
   return {
     principal,
-    grossAccruedInterest: roundedGrossInterest,
+    interestBilledThrough:
+      args.charges.length > 0 ? formatUsDayNumber(billedThrough) : null,
+    billedInterestDue,
+    unbilledInterest: roundedUnbilledInterest,
     interestCredits,
     unpaidInterest,
     totalPayoff: roundCents(principal + unpaidInterest),
-    perDiemInterest: roundCents(principal * dailyRate),
+    perDiemInterest: roundCents(dailyInterest(principal, args.loan.interestRate)),
   };
 }

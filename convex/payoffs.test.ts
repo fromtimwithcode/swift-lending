@@ -17,62 +17,258 @@ const baseLoan = {
   closeDate: "01/01/2026",
 };
 
+const billedThroughNovemberLoan = {
+  loanAmount: 216_000,
+  drawFundsTotal: 44_000,
+  drawFundsUsed: 44_000,
+  interestRate: 13,
+  closeDate: "08/28/2026",
+};
+
+const billedThroughNovemberDraws = [
+  { amountRequested: 25_000, status: "approved" as const, wireDate: "10/08/2026" },
+  { amountRequested: 19_000, status: "approved" as const, wireDate: "11/17/2026" },
+];
+
+const billedThroughNovemberCharges = [
+  {
+    type: "prepaid_interest" as const,
+    amount: 301.92,
+    principalBasis: 216_000,
+    interestRate: 13,
+    periodStart: "08/28/2026",
+    periodEnd: "08/31/2026",
+    dueDate: "08/28/2026",
+    status: "paid" as const,
+  },
+  {
+    _id: "september" as Id<"loanCharges">,
+    type: "monthly_interest" as const,
+    amount: 2_340,
+    principalBasis: 216_000,
+    interestRate: 13,
+    periodStart: "09/01/2026",
+    periodEnd: "09/30/2026",
+    dueDate: "10/01/2026",
+    status: "paid" as const,
+  },
+  {
+    type: "monthly_interest" as const,
+    amount: 1_863.33,
+    principalBasis: 172_000,
+    interestRate: 13,
+    periodStart: "10/01/2026",
+    periodEnd: "10/31/2026",
+    dueDate: "11/01/2026",
+    status: "waived" as const,
+  },
+  {
+    type: "draw_proration" as const,
+    amount: 209.76,
+    principalBasis: 25_000,
+    interestRate: 13,
+    periodStart: "10/08/2026",
+    periodEnd: "10/31/2026",
+    dueDate: "11/01/2026",
+    status: "waived" as const,
+  },
+  {
+    type: "monthly_interest" as const,
+    amount: 2_134.17,
+    principalBasis: 197_000,
+    interestRate: 13,
+    periodStart: "11/01/2026",
+    periodEnd: "11/30/2026",
+    dueDate: "12/01/2026",
+    status: "paid" as const,
+  },
+  {
+    type: "draw_proration" as const,
+    amount: 96.04,
+    principalBasis: 19_000,
+    interestRate: 13,
+    periodStart: "11/17/2026",
+    periodEnd: "11/30/2026",
+    dueDate: "12/01/2026",
+    status: "paid" as const,
+  },
+];
+
+const billedThroughNovemberPayments = [
+  {
+    amount: 2_340,
+    paymentDate: "10/01/2026",
+    dueDate: "10/01/2026",
+    status: "on_time" as const,
+    chargeId: "september" as Id<"loanCharges">,
+  },
+  { amount: 1_657.5, paymentDate: "11/02/2026", dueDate: "11/01/2026", status: "on_time" as const },
+  { amount: 2_230.21, paymentDate: "12/01/2026", dueDate: "12/01/2026", status: "on_time" as const },
+];
+
+function billedThroughNovemberPayoff(goodThroughDate: string) {
+  return calculateDatedPayoff({
+    loan: billedThroughNovemberLoan,
+    draws: billedThroughNovemberDraws,
+    payments: billedThroughNovemberPayments,
+    charges: billedThroughNovemberCharges,
+    goodThroughDate,
+  });
+}
+
+describe("per diem after the last billed interest period", () => {
+  test("adds $78 a day for each day after 11/30 through the good-through date", () => {
+    expect(billedThroughNovemberPayoff("12/07/2026")).toMatchObject({
+      principal: 216_000,
+      perDiemInterest: 78,
+      unpaidInterest: 546,
+      totalPayoff: 216_546,
+    });
+    expect(billedThroughNovemberPayoff("12/08/2026").unpaidInterest).toBe(624);
+    expect(billedThroughNovemberPayoff("12/09/2026").unpaidInterest).toBe(702);
+    expect(billedThroughNovemberPayoff("12/01/2026").unpaidInterest).toBe(78);
+  });
+
+  test("adds nothing on or before the billed-through date", () => {
+    expect(billedThroughNovemberPayoff("11/30/2026").unpaidInterest).toBe(0);
+    expect(billedThroughNovemberPayoff("11/20/2026").unpaidInterest).toBe(0);
+  });
+
+  test("unpaid interest never decreases as the good-through date moves later", () => {
+    let previous = -1;
+    for (let day = 0; day < 120; day += 1) {
+      const date = new Date(Date.UTC(2026, 8, 1 + day));
+      const goodThrough = `${String(date.getUTCMonth() + 1).padStart(2, "0")}/${String(date.getUTCDate()).padStart(2, "0")}/${date.getUTCFullYear()}`;
+      const { unpaidInterest } = billedThroughNovemberPayoff(goodThrough);
+      expect(unpaidInterest, goodThrough).toBeGreaterThanOrEqual(previous);
+      expect(unpaidInterest, goodThrough).toBeGreaterThanOrEqual(0);
+      previous = unpaidInterest;
+    }
+  });
+
+  test("a billed period still in progress owes per diem only through the good-through date", () => {
+    const december = {
+      type: "monthly_interest" as const,
+      amount: 2_340,
+      principalBasis: 216_000,
+      interestRate: 13,
+      periodStart: "12/01/2026",
+      periodEnd: "12/31/2026",
+      dueDate: "01/01/2027",
+      status: "scheduled" as const,
+    };
+    const payoff = (goodThroughDate: string, paidTowardDecember = 0) =>
+      calculateDatedPayoff({
+        loan: billedThroughNovemberLoan,
+        draws: billedThroughNovemberDraws,
+        payments: [
+          ...billedThroughNovemberPayments,
+          ...(paidTowardDecember > 0
+            ? [
+                {
+                  amount: paidTowardDecember,
+                  paymentDate: "12/05/2026",
+                  dueDate: "01/01/2027",
+                  status: "partial" as const,
+                },
+              ]
+            : []),
+        ],
+        charges: [...billedThroughNovemberCharges, december],
+        goodThroughDate,
+      });
+
+    expect(payoff("12/07/2026")).toMatchObject({
+      interestBilledThrough: "12/31/2026",
+      billedInterestDue: 546,
+      unbilledInterest: 0,
+      unpaidInterest: 546,
+    });
+    expect(payoff("12/07/2026", 300).unpaidInterest).toBe(246);
+    expect(payoff("12/31/2026").unpaidInterest).toBe(2_340);
+    expect(payoff("01/01/2027").unpaidInterest).toBe(2_418);
+  });
+
+  test("gives the same answer in every process time zone", () => {
+    const originalTimeZone = process.env.TZ;
+    const offsets = new Set<number>();
+    try {
+      for (const timeZone of ["UTC", "America/New_York", "Asia/Bangkok", "Pacific/Kiritimati"]) {
+        process.env.TZ = timeZone;
+        offsets.add(new Date(2026, 11, 7).getTimezoneOffset());
+        expect(billedThroughNovemberPayoff("12/07/2026"), timeZone).toMatchObject({
+          interestBilledThrough: "11/30/2026",
+          unpaidInterest: 546,
+        });
+        expect(billedThroughNovemberPayoff("11/01/2026").unpaidInterest, timeZone).toBe(0);
+        expect(billedThroughNovemberPayoff("03/08/2027").unpaidInterest, timeZone).toBe(7_644);
+      }
+    } finally {
+      if (originalTimeZone === undefined) delete process.env.TZ;
+      else process.env.TZ = originalTimeZone;
+    }
+    expect(offsets.size, "time zone changes take effect").toBe(4);
+  });
+});
+
+type PayoffChargeInput = Parameters<typeof calculateDatedPayoff>[0]["charges"][number];
+
+function charge(
+  fields: Omit<PayoffChargeInput, "principalBasis" | "interestRate"> &
+    Partial<Pick<PayoffChargeInput, "principalBasis" | "interestRate">>
+) {
+  return { principalBasis: 100_000, interestRate: 12, ...fields };
+}
+
+const paidJanuaryClosingInterest = charge({
+  amount: 1_000,
+  type: "prepaid_interest",
+  periodStart: "01/01/2026",
+  periodEnd: "01/31/2026",
+  dueDate: "01/01/2026",
+  status: "paid",
+});
+
 describe("dated payoff calculation", () => {
-  test("credits paid closing interest and monthly payments without double-counting paid charges", () => {
+  test("settled charges owe nothing and days after the last billed period accrue per diem", () => {
     const payoff = calculateDatedPayoff({
       loan: baseLoan,
       draws: [],
       payments: [
         {
           amount: 1_000,
-          paymentDate: "02/01/2026",
-          dueDate: "02/01/2026",
-          status: "on_time",
-        },
-        {
-          amount: 1_000,
           paymentDate: "03/01/2026",
           dueDate: "03/01/2026",
-          status: "late",
+          status: "on_time",
         },
       ],
       charges: [
-        {
-          amount: 1_000,
-          type: "prepaid_interest",
-          dueDate: "01/01/2026",
-          periodEnd: "01/31/2026",
-          status: "paid",
-        },
-        {
+        paidJanuaryClosingInterest,
+        charge({
           amount: 1_000,
           type: "monthly_interest",
-          dueDate: "02/01/2026",
-          periodEnd: "01/31/2026",
-          status: "paid",
-        },
-        {
-          amount: 1_000,
-          type: "monthly_interest",
-          dueDate: "03/01/2026",
+          periodStart: "02/01/2026",
           periodEnd: "02/28/2026",
+          dueDate: "03/01/2026",
           status: "paid",
-        },
+        }),
       ],
       goodThroughDate: "04/01/2026",
     });
 
     expect(payoff).toEqual({
       principal: 100_000,
-      grossAccruedInterest: 3_000,
-      interestCredits: 3_000,
-      unpaidInterest: 0,
-      totalPayoff: 100_000,
+      interestBilledThrough: "02/28/2026",
+      billedInterestDue: 0,
+      unbilledInterest: 1_066.67,
+      interestCredits: 0,
+      unpaidInterest: 1_066.67,
+      totalPayoff: 101_066.67,
       perDiemInterest: 33.33,
     });
   });
 
-  test("segments interest when a draw is funded", () => {
+  test("without charges, accrues actual days from closing at each funded balance", () => {
     const payoff = calculateDatedPayoff({
       loan: {
         ...baseLoan,
@@ -94,36 +290,84 @@ describe("dated payoff calculation", () => {
 
     expect(payoff).toMatchObject({
       principal: 150_000,
-      grossAccruedInterest: 2_500,
-      unpaidInterest: 2_500,
-      totalPayoff: 152_500,
+      interestBilledThrough: null,
+      unbilledInterest: 2_483.33,
+      unpaidInterest: 2_483.33,
+      totalPayoff: 152_483.33,
       perDiemInterest: 50,
     });
   });
 
-  test("credits prepaid closing interest even when payoff is before month end", () => {
+  test("without charges, nets recorded payments against accrued interest", () => {
+    const payoff = calculateDatedPayoff({
+      loan: baseLoan,
+      draws: [],
+      payments: [
+        {
+          amount: 1_000,
+          paymentDate: "01/30/2026",
+          dueDate: "02/01/2026",
+          status: "on_time",
+        },
+      ],
+      charges: [],
+      goodThroughDate: "01/31/2026",
+    });
+
+    expect(payoff).toMatchObject({
+      unbilledInterest: 1_033.33,
+      interestCredits: 1_000,
+      unpaidInterest: 33.33,
+    });
+  });
+
+  test("a draw funded after the billed-through date accrues from its wire date", () => {
+    const payoff = calculateDatedPayoff({
+      loan: {
+        ...baseLoan,
+        loanAmount: 150_000,
+        drawFundsTotal: 50_000,
+        drawFundsUsed: 50_000,
+      },
+      draws: [
+        {
+          amountRequested: 50_000,
+          status: "approved",
+          wireDate: "02/10/2026",
+        },
+      ],
+      payments: [],
+      charges: [paidJanuaryClosingInterest],
+      goodThroughDate: "02/15/2026",
+    });
+
+    expect(payoff).toMatchObject({
+      principal: 150_000,
+      unbilledInterest: 600,
+      unpaidInterest: 600,
+      perDiemInterest: 50,
+    });
+  });
+
+  test("paid closing interest covers its month even when payoff is before month end", () => {
     const payoff = calculateDatedPayoff({
       loan: baseLoan,
       draws: [],
       payments: [],
-      charges: [
-        {
-          amount: 1_000,
-          type: "prepaid_interest",
-          dueDate: "01/01/2026",
-          periodEnd: "01/31/2026",
-          status: "paid",
-        },
-      ],
+      charges: [paidJanuaryClosingInterest],
       goodThroughDate: "01/15/2026",
     });
 
-    expect(payoff.grossAccruedInterest).toBe(466.67);
-    expect(payoff.interestCredits).toBe(1_000);
-    expect(payoff.unpaidInterest).toBe(0);
+    expect(payoff).toMatchObject({
+      interestBilledThrough: "01/31/2026",
+      billedInterestDue: 0,
+      unbilledInterest: 0,
+      unpaidInterest: 0,
+      totalPayoff: 100_000,
+    });
   });
 
-  test("excludes missed payments and applies waivers through the payoff date", () => {
+  test("excludes missed payments and credits payments that match no charge", () => {
     const payoff = calculateDatedPayoff({
       loan: baseLoan,
       draws: [],
@@ -142,30 +386,29 @@ describe("dated payoff calculation", () => {
         },
       ],
       charges: [
-        {
-          amount: 1_000,
-          type: "prepaid_interest",
-          dueDate: "01/01/2026",
-          periodEnd: "01/31/2026",
-          status: "paid",
-        },
-        {
+        paidJanuaryClosingInterest,
+        charge({
           amount: 1_000,
           type: "monthly_interest",
-          dueDate: "03/01/2026",
+          periodStart: "02/01/2026",
           periodEnd: "02/28/2026",
+          dueDate: "03/01/2026",
           status: "waived",
-        },
+        }),
       ],
       goodThroughDate: "04/01/2026",
     });
 
-    expect(payoff.interestCredits).toBe(3_000);
-    expect(payoff.unpaidInterest).toBe(0);
+    expect(payoff).toMatchObject({
+      billedInterestDue: 0,
+      unbilledInterest: 1_066.67,
+      interestCredits: 1_000,
+      unpaidInterest: 66.67,
+    });
   });
 
-  test("a waived short-paid charge credits only its unpaid balance", () => {
-    const chargeId = "charge-feb" as Id<"loanCharges">;
+  test("a waived short-paid charge owes nothing and leaves no credit for later days", () => {
+    const chargeId = "charge-jan" as Id<"loanCharges">;
     const payoff = calculateDatedPayoff({
       loan: baseLoan,
       draws: [],
@@ -179,92 +422,111 @@ describe("dated payoff calculation", () => {
         },
       ],
       charges: [
-        {
+        charge({
           _id: chargeId,
           amount: 1_000,
           type: "monthly_interest",
-          dueDate: "02/01/2026",
+          periodStart: "01/01/2026",
           periodEnd: "01/31/2026",
+          dueDate: "02/01/2026",
           status: "waived",
-        },
+        }),
       ],
       goodThroughDate: "02/01/2026",
     });
 
-    expect(payoff.interestCredits).toBe(1_000);
-    expect(payoff.unpaidInterest).toBe(0);
+    expect(payoff).toMatchObject({
+      billedInterestDue: 0,
+      interestCredits: 0,
+      unpaidInterest: 33.33,
+    });
   });
 
-  test("unlinked payments cover owed charges before reducing a same-day waiver", () => {
+  test("unlinked payments cover owed charges before a same-day waiver", () => {
     const payoff = calculateDatedPayoff({
       loan: baseLoan,
       draws: [],
       payments: [
         {
-          amount: 1_200,
+          amount: 900,
           paymentDate: "03/01/2026",
           dueDate: "03/01/2026",
           status: "partial",
         },
       ],
       charges: [
-        {
+        charge({
           amount: 1_000,
           type: "monthly_interest",
-          dueDate: "03/01/2026",
+          periodStart: "02/01/2026",
           periodEnd: "02/28/2026",
-          status: "paid",
-        },
-        {
+          dueDate: "03/01/2026",
+          status: "scheduled",
+        }),
+        charge({
           amount: 500,
           type: "draw_proration",
-          dueDate: "03/01/2026",
+          principalBasis: 50_000,
+          periodStart: "02/10/2026",
           periodEnd: "02/28/2026",
+          dueDate: "03/01/2026",
           status: "waived",
-        },
+        }),
       ],
-      goodThroughDate: "03/01/2026",
+      goodThroughDate: "02/28/2026",
     });
 
-    expect(payoff.interestCredits).toBe(1_500);
+    expect(payoff).toMatchObject({
+      billedInterestDue: 100,
+      unbilledInterest: 0,
+      unpaidInterest: 100,
+    });
   });
 
-  test("a combined payment linked to the monthly charge also covers its waived proration", () => {
+  test("a payment linked to one same-day charge also pays the rest of its group", () => {
     const monthlyChargeId = "charge-monthly" as Id<"loanCharges">;
-    const payoff = calculateDatedPayoff({
-      loan: baseLoan,
-      draws: [],
-      payments: [
-        {
-          amount: 1_050,
-          paymentDate: "03/01/2026",
-          dueDate: "03/01/2026",
-          status: "on_time",
-          chargeId: monthlyChargeId,
-        },
-      ],
-      charges: [
-        {
-          _id: monthlyChargeId,
-          amount: 1_000,
-          type: "monthly_interest",
-          dueDate: "03/01/2026",
-          periodEnd: "02/28/2026",
-          status: "paid",
-        },
-        {
-          _id: "charge-draw" as Id<"loanCharges">,
-          amount: 50,
-          type: "draw_proration",
-          dueDate: "03/01/2026",
-          periodEnd: "02/28/2026",
-          status: "waived",
-        },
-      ],
-      goodThroughDate: "03/01/2026",
-    });
+    const payoffAfterPaying = (amount: number) =>
+      calculateDatedPayoff({
+        loan: baseLoan,
+        draws: [],
+        payments: [
+          {
+            amount,
+            paymentDate: "03/01/2026",
+            dueDate: "03/01/2026",
+            status: "on_time",
+            chargeId: monthlyChargeId,
+          },
+        ],
+        charges: [
+          charge({
+            _id: monthlyChargeId,
+            amount: 1_000,
+            type: "monthly_interest",
+            periodStart: "02/01/2026",
+            periodEnd: "02/28/2026",
+            dueDate: "03/01/2026",
+            status: "scheduled",
+          }),
+          charge({
+            _id: "charge-draw" as Id<"loanCharges">,
+            amount: 50,
+            type: "draw_proration",
+            principalBasis: 5_000,
+            periodStart: "02/10/2026",
+            periodEnd: "02/28/2026",
+            dueDate: "03/01/2026",
+            status: "scheduled",
+          }),
+        ],
+        goodThroughDate: "02/28/2026",
+      });
 
-    expect(payoff.interestCredits).toBe(1_050);
+    expect(payoffAfterPaying(1_000).unpaidInterest).toBe(50);
+    expect(payoffAfterPaying(1_050)).toMatchObject({
+      unpaidInterest: 0,
+      interestCredits: 0,
+    });
   });
 
   test("refuses a payoff when funded draw records disagree with the saved balance", () => {

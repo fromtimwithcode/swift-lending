@@ -3,7 +3,6 @@ export const MONEY_SCALE = 100;
 export const PERCENTAGE_DIVISOR = 100;
 export const MONTHS_PER_YEAR = 12;
 export const DEFAULT_LOAN_TERM_MONTHS = 6;
-export const PAYOFF_DAYS_PER_MONTH = 30;
 export const PAYMENT_MATCH_TOLERANCE = 0.01;
 export const INTEREST_CHARGE_WINDOW_DAYS = 14;
 export const PAYMENT_REMINDER_WINDOW_DAYS = 14;
