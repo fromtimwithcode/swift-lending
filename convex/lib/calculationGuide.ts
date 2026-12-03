@@ -1,7 +1,6 @@
 import {
   MONTHS_PER_YEAR,
   PAYMENT_MATCH_TOLERANCE,
-  PAYOFF_DAYS_PER_MONTH,
 } from "./financialRules";
 import type { AppConfiguration } from "./appConfiguration";
 
@@ -204,24 +203,24 @@ export function getCalculationGuide(configuration: AppConfiguration) {
       description: "How the formal payoff amount and downloadable statement are calculated for a selected good-through date.",
       rules: [
         {
-          name: "Time used for interest",
-          formula: `(Year difference × ${MONTHS_PER_YEAR}) + month difference + day difference ÷ ${PAYOFF_DAYS_PER_MONTH}`,
-          detail: "This is the 30/360 method: each month is treated as 30 days and each year as 360 days.",
+          name: "Billed interest",
+          formula: "Each billed interest period's charges − payments applied to them",
+          detail: "Paid and waived periods owe $0. Same-day monthly interest and draw adjustments share payments, matching payment reminders, and a waiver forgives only what is still unpaid. Overpayments in past periods are not carried forward.",
         },
         {
-          name: "Interest as principal changes",
-          formula: "Each principal balance × annual rate ÷ 360 × days at that balance",
-          detail: "Interest is calculated in separate periods at every funded draw, so later advances are not treated as outstanding from closing.",
+          name: "Billed period still in progress",
+          formula: "Charge principal × annual rate ÷ 100 ÷ 360 × days from period start through the good-through date",
+          detail: "Counts both dates and never exceeds the charge amount. Applies when the good-through date falls inside a billed period that has not been paid or waived.",
         },
         {
-          name: "Interest credits",
-          formula: "Recorded payments + paid closing interest + unpaid waived interest through the good-through date",
-          detail: "Missed and future-dated payments are excluded. Paid and waived charges are reconciled with logged payments so the same interest is not credited twice.",
+          name: "Interest after the last billed period",
+          formula: "Principal outstanding × annual rate ÷ 100 ÷ 360 × days after the last billed period end through the good-through date",
+          detail: "Uses actual calendar days and includes the good-through date. Each funded draw accrues from its wire date. A loan with no interest charges accrues from the closing date.",
         },
         {
           name: "Payoff amount",
-          formula: "Principal outstanding + accrued interest − interest credits",
-          detail: "Unpaid interest cannot fall below $0. The final payoff is rounded to cents.",
+          formula: "Principal outstanding + billed interest + interest after the last billed period − payments not applied to a charge",
+          detail: "Unpaid interest cannot fall below $0. Missed payments are excluded. The final payoff is rounded to cents.",
         },
         {
           name: "Per diem after the good-through date",

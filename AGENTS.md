@@ -59,6 +59,7 @@
 - Reminders cover funded loans only, matching `recordPayment`. They come from `getReminderData` in `convex/loanPayments.ts`: open charge groups (same-day `monthly_interest` + `draw_proration` combine) and, for due dates with no monthly-interest charge, an estimated `monthly_payment` reminder.
 - Deleting requires a trimmed reason (`getDeleteReasonError` in `convex/lib/paymentReminders.ts`). Charge-backed deletes waive the open charges and store `loanCharges.waiver`; estimated reminders get a `paymentReminderDismissals` row. Both are restorable from the loan page and logged to the Activity Log.
 - A waived charge forgives only its unpaid balance. Payoff (`convex/lib/payoffCalculations.ts`) pools same-day interest payments the same way reminders do; keep the two consistent.
+- Payoff is ledger-based. Billed charge groups owe their unpaid balance (paid or waived groups owe $0 and leave no credit). Each day after the latest charge `periodEnd`, through the good-through date inclusive, accrues principal × rate ÷ 360. Do day math with `parseUsDayNumber`, not local `Date`s.
 - Combined interest charge statuses are reconciled by `syncInterestChargeStatusesForDueDate` in `convex/lib/interestChargeStatus.ts`; call it after changing which charges in a due-date group are open.
 
 ## Investor Payments
